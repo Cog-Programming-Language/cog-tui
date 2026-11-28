@@ -1,0 +1,903 @@
+// Typed Cog values and pure layout helpers for the primitive native ABI.
+
+use bytes;
+use err::Error;
+use fmt;
+use str::{build, builder};
+
+
+const KEY_BASE = 1114113;
+const KEY_BACKSPACE = KEY_BASE + 9;
+const KEY_RESIZE = KEY_BASE + 11;
+const KEY_BACKTAB = KEY_BASE + 12;
+const KEY_FUNCTION_BASE = 1114144;
+const KEY_UNKNOWN_BASE = 1179648;
+const EVENT_KIND_KEY = 1;
+const EVENT_KIND_RESIZE = 2;
+const EVENT_KIND_MOUSE = 3;
+
+public enum Color {
+    Default,
+    Black,
+    Red,
+    Green,
+    Yellow,
+    Blue,
+    Magenta,
+    Cyan,
+    White,
+}
+
+public enum Attribute {
+    Bold,
+    Dim,
+    Underline,
+    Reverse,
+    Blink,
+}
+
+public enum Key {
+    None,
+    Character(codepoint: int),
+    Escape,
+    Enter,
+    Tab,
+    Backspace,
+    Up,
+    Down,
+    Left,
+    Right,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    Delete,
+    Insert,
+    Resize,
+    BackTab,
+    F1,
+    F2,
+    F3,
+    F4,
+    F5,
+    F6,
+    F7,
+    F8,
+    F9,
+    F10,
+    F11,
+    F12,
+    Unknown(code: int),
+}
+
+public enum Event {
+    Idle,
+    Key(key: Key),
+    Resize(width: int, height: int),
+    Mouse(
+        x: int,
+        y: int,
+        button: MouseButton,
+        shift: bool,
+        control: bool,
+        alt: bool,
+    ),
+}
+
+public enum MouseButton {
+    None,
+    LeftPress,
+    LeftClick,
+    LeftRelease,
+    LeftDoubleClick,
+    LeftTripleClick,
+    MiddlePress,
+    MiddleClick,
+    MiddleRelease,
+    MiddleDoubleClick,
+    MiddleTripleClick,
+    RightPress,
+    RightClick,
+    RightRelease,
+    RightDoubleClick,
+    RightTripleClick,
+    WheelUp,
+    WheelDown,
+    WheelLeft,
+    WheelRight,
+    Move,
+    Unknown(code: int),
+}
+
+public enum Modifier {
+    Shift,
+    Control,
+    Alt,
+}
+
+public struct Rect {
+    x: int,
+    y: int,
+    width: int,
+    height: int,
+}
+
+public struct ListState {
+    selected: int,
+    scroll: int,
+}
+
+public fn list_state_empty() -> ListState {
+    ListState(selected: 0, scroll: 0)
+}
+
+public fn list_state_select(
+    state: ListState,
+    selected: int,
+    item_count: int,
+    page_size: int,
+) -> ListState {
+    if item_count <= 0 { return list_state_empty(); }
+    const page = if page_size < 1 { 1 } else { page_size };
+    const target = clamp(selected, 0, item_count - 1);
+    const max_scroll = if item_count > page { item_count - page } else { 0 };
+    var scroll = clamp(state.scroll, 0, max_scroll);
+    if target < scroll { scroll = target; }
+    else if target - scroll >= page { scroll = target - page + 1; }
+    ListState(selected: target, scroll: clamp(scroll, 0, max_scroll))
+}
+
+public fn list_state_move(
+    state: ListState,
+    delta: int,
+    item_count: int,
+    page_size: int,
+) -> ListState {
+    if item_count <= 0 { return list_state_empty(); }
+    const bounded = list_state_select(state, state.selected, item_count, page_size);
+    var target = bounded.selected;
+    if delta < 0 {
+        if delta < -target { target = 0; }
+        else { target += delta; }
+    } else {
+        const remaining = item_count - 1 - target;
+        if delta > remaining { target = item_count - 1; }
+        else { target += delta; }
+    }
+    list_state_select(bounded, target, item_count, page_size)
+}
+
+public struct Style {
+    foreground: Color,
+    background: Color,
+    bold: bool,
+    dim: bool,
+    underline: bool,
+    reverse: bool,
+    blink: bool,
+}
+
+public struct TextInput {
+    characters: str[],
+    cursor: int,
+}
+
+public struct TextArea {
+    characters: str[],
+    cursor: int,
+    preferred_column: int,
+}
+
+public struct FocusState {
+    focused: int,
+}
+
+public fn text_input_empty() -> TextInput {
+    TextInput(characters: [], cursor: 0)
+}
+
+public fn text_input_from_str(value: str) -> TextInput {
+    var characters: str[] = [];
+    for character in value { characters.append((character as str)); }
+    TextInput(characters: characters, cursor: characters.len())
+}
+
+public fn text_input_insert(input: TextInput, value: str) -> TextInput {
+    var inserted: str[] = [];
+    for character in value { inserted.append((character as str)); }
+    const added = inserted.len();
+    if added == 0 { return input; }
+    const length = input.characters.len();
+    const cursor = clamp(input.cursor, 0, length);
+    var characters: str[] = [];
+    var index = 0;
+    while index < cursor {
+        characters.append(input.characters[index]!!);
+        index += 1;
+    }
+    for character in inserted { characters.append(character); }
+    while index < length {
+        characters.append(input.characters[index]!!);
+        index += 1;
+    }
+    TextInput(characters: characters, cursor: cursor + added)
+}
+
+public fn text_input_backspace(input: TextInput) -> TextInput {
+    const length = input.characters.len();
+    const cursor = clamp(input.cursor, 0, length);
+    if cursor == 0 { return input; }
+    var characters: str[] = [];
+    var index = 0;
+    while index < cursor - 1 {
+        characters.append(input.characters[index]!!);
+        index += 1;
+    }
+    index += 1;
+    while index < length {
+        characters.append(input.characters[index]!!);
+        index += 1;
+    }
+    TextInput(characters: characters, cursor: cursor - 1)
+}
+
+public fn text_input_delete(input: TextInput) -> TextInput {
+    const length = input.characters.len();
+    const cursor = clamp(input.cursor, 0, length);
+    if cursor >= length { return input; }
+    var characters: str[] = [];
+    var index = 0;
+    while index < cursor {
+        characters.append(input.characters[index]!!);
+        index += 1;
+    }
+    index += 1;
+    while index < length {
+        characters.append(input.characters[index]!!);
+        index += 1;
+    }
+    TextInput(characters: characters, cursor: cursor)
+}
+
+public fn text_input_left(input: TextInput) -> TextInput {
+    TextInput(
+        characters: input.characters,
+        cursor: clamp(input.cursor - 1, 0, input.characters.len()),
+    )
+}
+
+public fn text_input_right(input: TextInput) -> TextInput {
+    TextInput(
+        characters: input.characters,
+        cursor: clamp(input.cursor + 1, 0, input.characters.len()),
+    )
+}
+
+fn text_input_format(input: TextInput, show_cursor: bool) -> str {
+    const length = input.characters.len();
+    const cursor = clamp(input.cursor, 0, length);
+    var output = "";
+    var index = 0;
+    while index < length {
+        if show_cursor && index == cursor { output = output + "|"; }
+        output = output + input.characters[index]!!;
+        index += 1;
+    }
+    if show_cursor && index == cursor { output = output + "|"; }
+    output
+}
+
+public fn text_input_value(input: TextInput) -> str {
+    text_input_format(input, false)
+}
+
+public fn text_input_display(input: TextInput) -> str {
+    text_input_format(input, true)
+}
+
+public fn text_area_empty() -> TextArea {
+    TextArea(characters: [], cursor: 0, preferred_column: -1)
+}
+
+public fn text_area_from_str(value: str) -> TextArea {
+    var characters: str[] = [];
+    for character in value { characters.append((character as str)); }
+    TextArea(characters: characters, cursor: characters.len(), preferred_column: -1)
+}
+
+fn text_area_as_input(area: TextArea) -> TextInput {
+    TextInput(
+        characters: area.characters,
+        cursor: clamp(area.cursor, 0, area.characters.len()),
+    )
+}
+
+public fn text_area_value(area: TextArea) -> str {
+    var output = builder()!!;
+    for character in area.characters { fmt::write(output, "{}", character)!!; }
+    build(output)!!
+}
+
+public fn text_area_insert(area: TextArea, value: str) -> TextArea {
+    const input = text_input_insert(text_area_as_input(area), value);
+    TextArea(characters: input.characters, cursor: input.cursor, preferred_column: -1)
+}
+
+public fn text_area_newline(area: TextArea) -> TextArea {
+    text_area_insert(area, "\n")
+}
+
+public fn text_area_backspace(area: TextArea) -> TextArea {
+    const input = text_input_backspace(text_area_as_input(area));
+    TextArea(characters: input.characters, cursor: input.cursor, preferred_column: -1)
+}
+
+public fn text_area_delete(area: TextArea) -> TextArea {
+    const input = text_input_delete(text_area_as_input(area));
+    TextArea(characters: input.characters, cursor: input.cursor, preferred_column: -1)
+}
+
+public fn text_area_left(area: TextArea) -> TextArea {
+    const input = text_input_left(text_area_as_input(area));
+    TextArea(characters: input.characters, cursor: input.cursor, preferred_column: -1)
+}
+
+public fn text_area_right(area: TextArea) -> TextArea {
+    const input = text_input_right(text_area_as_input(area));
+    TextArea(characters: input.characters, cursor: input.cursor, preferred_column: -1)
+}
+
+fn text_area_line_start(area: TextArea, target_line: int) -> int {
+    var line = 0;
+    var index = 0;
+    while index < area.characters.len() && line < target_line {
+        if area.characters[index]!! == "\n" { line += 1; }
+        index += 1;
+    }
+    index
+}
+
+fn text_area_line_end(area: TextArea, start: int) -> int {
+    var end = start;
+    while end < area.characters.len() && area.characters[end]!! != "\n" {
+        end += 1;
+    }
+    end
+}
+
+public fn text_area_line_count(area: TextArea) -> int {
+    var count = 1;
+    for character in area.characters {
+        if character == "\n" { count += 1; }
+    }
+    count
+}
+
+public fn text_area_cursor_line(area: TextArea) -> int {
+    const cursor = clamp(area.cursor, 0, area.characters.len());
+    var line = 0;
+    var index = 0;
+    while index < cursor {
+        if area.characters[index]!! == "\n" { line += 1; }
+        index += 1;
+    }
+    line
+}
+
+public fn text_area_cursor_column(area: TextArea) -> int {
+    const cursor = clamp(area.cursor, 0, area.characters.len());
+    cursor - text_area_line_start(area, text_area_cursor_line(area))
+}
+
+public fn text_area_set_cursor(area: TextArea, line: int, column: int) -> TextArea {
+    const target_line = clamp(line, 0, text_area_line_count(area) - 1);
+    const start = text_area_line_start(area, target_line);
+    const end = text_area_line_end(area, start);
+    TextArea(
+        characters: area.characters,
+        cursor: start + clamp(column, 0, end - start),
+        preferred_column: -1,
+    )
+}
+
+public fn text_area_line(area: TextArea, requested_line: int) -> str {
+    if requested_line < 0 || requested_line >= text_area_line_count(area) {
+        return "";
+    }
+    const start = text_area_line_start(area, requested_line);
+    const end = text_area_line_end(area, start);
+    var output = builder()!!;
+    var index = start;
+    while index < end {
+        fmt::write(output, "{}", area.characters[index]!!)!!;
+        index += 1;
+    }
+    build(output)!!
+}
+
+public fn text_area_line_display(area: TextArea, requested_line: int) -> str {
+    if requested_line < 0 || requested_line >= text_area_line_count(area) {
+        return "";
+    }
+    const start = text_area_line_start(area, requested_line);
+    const end = text_area_line_end(area, start);
+    var characters: str[] = [];
+    var index = start;
+    while index < end {
+        characters.append(area.characters[index]!!);
+        index += 1;
+    }
+    if requested_line == text_area_cursor_line(area) {
+        return text_input_format(
+            TextInput(
+                characters: characters,
+                cursor: clamp(area.cursor - start, 0, characters.len()),
+            ),
+            true,
+        );
+    }
+    var output = builder()!!;
+    for character in characters { fmt::write(output, "{}", character)!!; }
+    build(output)!!
+}
+
+public fn text_area_line_display_window(
+    area: TextArea,
+    requested_line: int,
+    start_column: int,
+    max_characters: int,
+) -> str {
+    if requested_line < 0 || requested_line >= text_area_line_count(area) {
+        return "";
+    }
+    const start = text_area_line_start(area, requested_line);
+    const end = text_area_line_end(area, start);
+    const line_length = end - start;
+    const left = clamp(start_column, 0, line_length);
+    const cursor = area.cursor - start - left;
+    const cursor_visible = requested_line == text_area_cursor_line(area) &&
+        cursor >= 0 && cursor <= max_characters;
+    var count = clamp(max_characters, 0, line_length - left);
+    if cursor_visible && count > 0 { count -= 1; }
+    var characters: str[] = [];
+    var index = start + left;
+    const limit = index + count;
+    while index < limit {
+        characters.append(area.characters[index]!!);
+        index += 1;
+    }
+    if cursor_visible && max_characters > 0 {
+        return text_input_format(
+            TextInput(characters: characters, cursor: clamp(cursor, 0, characters.len())),
+            true,
+        );
+    }
+    var output = builder()!!;
+    for character in characters { fmt::write(output, "{}", character)!!; }
+    build(output)!!
+}
+
+public fn text_area_up(area: TextArea) -> TextArea {
+    const line = text_area_cursor_line(area);
+    if line <= 0 { return area; }
+    const column = if area.preferred_column < 0 {
+        text_area_cursor_column(area)
+    } else {
+        area.preferred_column
+    };
+    const start = text_area_line_start(area, line - 1);
+    const end = text_area_line_end(area, start);
+    TextArea(
+        characters: area.characters,
+        cursor: start + clamp(column, 0, end - start),
+        preferred_column: column,
+    )
+}
+
+public fn text_area_down(area: TextArea) -> TextArea {
+    const line = text_area_cursor_line(area);
+    if line + 1 >= text_area_line_count(area) { return area; }
+    const column = if area.preferred_column < 0 {
+        text_area_cursor_column(area)
+    } else {
+        area.preferred_column
+    };
+    const start = text_area_line_start(area, line + 1);
+    const end = text_area_line_end(area, start);
+    TextArea(
+        characters: area.characters,
+        cursor: start + clamp(column, 0, end - start),
+        preferred_column: column,
+    )
+}
+
+public fn text_area_page_up(area: TextArea, line_count: int) -> TextArea {
+    var result = area;
+    var remaining = if line_count < 0 { 0 } else { line_count };
+    while remaining > 0 {
+        result = text_area_up(result);
+        remaining -= 1;
+    }
+    result
+}
+
+public fn text_area_page_down(area: TextArea, line_count: int) -> TextArea {
+    var result = area;
+    var remaining = if line_count < 0 { 0 } else { line_count };
+    while remaining > 0 {
+        result = text_area_down(result);
+        remaining -= 1;
+    }
+    result
+}
+
+public fn text_area_home(area: TextArea) -> TextArea {
+    TextArea(
+        characters: area.characters,
+        cursor: text_area_line_start(area, text_area_cursor_line(area)),
+        preferred_column: -1,
+    )
+}
+
+public fn text_area_end(area: TextArea) -> TextArea {
+    const start = text_area_line_start(area, text_area_cursor_line(area));
+    TextArea(
+        characters: area.characters,
+        cursor: text_area_line_end(area, start),
+        preferred_column: -1,
+    )
+}
+
+public fn focus_state_empty() -> FocusState {
+    FocusState(focused: 0)
+}
+
+public fn focus_state_select(state: FocusState, focused: int, pane_count: int) -> FocusState {
+    if pane_count <= 0 { return focus_state_empty(); }
+    FocusState(focused: clamp(focused, 0, pane_count - 1))
+}
+
+public fn focus_state_next(state: FocusState, pane_count: int) -> FocusState {
+    if pane_count <= 0 { return focus_state_empty(); }
+    const bounded = focus_state_select(state, state.focused, pane_count);
+    const next = if bounded.focused + 1 >= pane_count { 0 } else { bounded.focused + 1 };
+    FocusState(focused: next)
+}
+
+public fn focus_state_previous(state: FocusState, pane_count: int) -> FocusState {
+    if pane_count <= 0 { return focus_state_empty(); }
+    const bounded = focus_state_select(state, state.focused, pane_count);
+    const previous = if bounded.focused <= 0 { pane_count - 1 } else { bounded.focused - 1 };
+    FocusState(focused: previous)
+}
+
+public fn color_code(color: Color) -> int {
+    match color {
+        Color::Default => -1,
+        Color::Black => 0,
+        Color::Red => 1,
+        Color::Green => 2,
+        Color::Yellow => 3,
+        Color::Blue => 4,
+        Color::Magenta => 5,
+        Color::Cyan => 6,
+        Color::White => 7,
+    }
+}
+
+public fn attribute_code(attribute: Attribute) -> int {
+    match attribute {
+        Attribute::Bold => 1,
+        Attribute::Dim => 2,
+        Attribute::Underline => 4,
+        Attribute::Reverse => 8,
+        Attribute::Blink => 16,
+    }
+}
+
+public fn style_flags(style: Style) -> int {
+    var flags = 0;
+    if style.bold { flags += 1; }
+    if style.dim { flags += 2; }
+    if style.underline { flags += 4; }
+    if style.reverse { flags += 8; }
+    if style.blink { flags += 16; }
+    flags
+}
+
+public fn style_with_attributes(
+    foreground: Color,
+    background: Color,
+    attributes: Attribute[],
+) -> Style {
+    var bold = false;
+    var dim = false;
+    var underline = false;
+    var reverse = false;
+    var blink = false;
+    var index = 0;
+    while index < attributes.len() {
+        const attribute = attributes[index]!!;
+        when attribute is Attribute::Bold { bold = true; }
+        when attribute is Attribute::Dim { dim = true; }
+        when attribute is Attribute::Underline { underline = true; }
+        when attribute is Attribute::Reverse { reverse = true; }
+        when attribute is Attribute::Blink { blink = true; }
+        index += 1;
+    }
+    Style(
+        foreground: foreground,
+        background: background,
+        bold: bold,
+        dim: dim,
+        underline: underline,
+        reverse: reverse,
+        blink: blink,
+    )
+}
+
+public fn key_from_code(raw: int) -> Key {
+    if raw == -1 { return Key::None(); }
+    if raw == 27 { return Key::Escape(); }
+    if raw == 9 { return Key::Tab(); }
+    if raw == 10 || raw == 13 { return Key::Enter(); }
+    if raw == 8 || raw == 127 || raw == KEY_BACKSPACE {
+        return Key::Backspace();
+    }
+    if raw == KEY_BASE { return Key::Up(); }
+    if raw == KEY_BASE + 1 { return Key::Down(); }
+    if raw == KEY_BASE + 2 { return Key::Left(); }
+    if raw == KEY_BASE + 3 { return Key::Right(); }
+    if raw == KEY_BASE + 4 { return Key::Home(); }
+    if raw == KEY_BASE + 5 { return Key::End(); }
+    if raw == KEY_BASE + 6 { return Key::PageUp(); }
+    if raw == KEY_BASE + 7 { return Key::PageDown(); }
+    if raw == KEY_BASE + 8 { return Key::Delete(); }
+    if raw == KEY_BASE + 10 { return Key::Insert(); }
+    if raw == KEY_RESIZE { return Key::Resize(); }
+    if raw == KEY_BACKTAB { return Key::BackTab(); }
+    if raw == KEY_FUNCTION_BASE { return Key::F1(); }
+    if raw == KEY_FUNCTION_BASE + 1 { return Key::F2(); }
+    if raw == KEY_FUNCTION_BASE + 2 { return Key::F3(); }
+    if raw == KEY_FUNCTION_BASE + 3 { return Key::F4(); }
+    if raw == KEY_FUNCTION_BASE + 4 { return Key::F5(); }
+    if raw == KEY_FUNCTION_BASE + 5 { return Key::F6(); }
+    if raw == KEY_FUNCTION_BASE + 6 { return Key::F7(); }
+    if raw == KEY_FUNCTION_BASE + 7 { return Key::F8(); }
+    if raw == KEY_FUNCTION_BASE + 8 { return Key::F9(); }
+    if raw == KEY_FUNCTION_BASE + 9 { return Key::F10(); }
+    if raw == KEY_FUNCTION_BASE + 10 { return Key::F11(); }
+    if raw == KEY_FUNCTION_BASE + 11 { return Key::F12(); }
+    if raw >= KEY_UNKNOWN_BASE { return Key::Unknown(code: raw - KEY_UNKNOWN_BASE); }
+    if raw >= 0 && raw <= 55295 {
+        return Key::Character(codepoint: raw);
+    }
+    if raw >= 57344 && raw <= 1114111 {
+        return Key::Character(codepoint: raw);
+    }
+    Key::Unknown(code: raw)
+}
+
+public fn codepoint_text(codepoint: int) -> str {
+    if codepoint < 0 || codepoint > 1114111 ||
+        (codepoint >= 55296 && codepoint <= 57343) {
+        return Error::InvalidArgument("Unicode scalar value");
+    }
+    var width = 1;
+    if codepoint > 127 && codepoint <= 2047 { width = 2; }
+    else if codepoint > 2047 && codepoint <= 65535 { width = 3; }
+    else if codepoint > 65535 { width = 4; }
+
+    var encoded = bytes::new(width)!!;
+    if width == 1 {
+        bytes::set(encoded, 0, codepoint)!!;
+    } else if width == 2 {
+        bytes::set(encoded, 0, 192 + codepoint / 64)!!;
+        bytes::set(encoded, 1, 128 + codepoint % 64)!!;
+    } else if width == 3 {
+        bytes::set(encoded, 0, 224 + codepoint / 4096)!!;
+        bytes::set(encoded, 1, 128 + (codepoint / 64) % 64)!!;
+        bytes::set(encoded, 2, 128 + codepoint % 64)!!;
+    } else {
+        bytes::set(encoded, 0, 240 + codepoint / 262144)!!;
+        bytes::set(encoded, 1, 128 + (codepoint / 4096) % 64)!!;
+        bytes::set(encoded, 2, 128 + (codepoint / 64) % 64)!!;
+        bytes::set(encoded, 3, 128 + codepoint % 64)!!;
+    }
+    bytes::to_str(encoded, 0, width)!!
+}
+
+public fn event_from_code(raw: int, width: int, height: int) -> Event {
+    if raw == -1 { return Event::Idle(); }
+    if raw == KEY_RESIZE {
+        return Event::Resize(width: width, height: height);
+    }
+    Event::Key(key: key_from_code(raw))
+}
+
+public fn mouse_button_from_code(raw: int) -> MouseButton {
+    if raw == 0 { return MouseButton::None(); }
+    if raw == 1 { return MouseButton::LeftPress(); }
+    if raw == 2 { return MouseButton::LeftClick(); }
+    if raw == 3 { return MouseButton::LeftRelease(); }
+    if raw == 4 { return MouseButton::LeftDoubleClick(); }
+    if raw == 5 { return MouseButton::LeftTripleClick(); }
+    if raw == 6 { return MouseButton::MiddlePress(); }
+    if raw == 7 { return MouseButton::MiddleClick(); }
+    if raw == 8 { return MouseButton::MiddleRelease(); }
+    if raw == 9 { return MouseButton::MiddleDoubleClick(); }
+    if raw == 10 { return MouseButton::MiddleTripleClick(); }
+    if raw == 11 { return MouseButton::RightPress(); }
+    if raw == 12 { return MouseButton::RightClick(); }
+    if raw == 13 { return MouseButton::RightRelease(); }
+    if raw == 14 { return MouseButton::RightDoubleClick(); }
+    if raw == 15 { return MouseButton::RightTripleClick(); }
+    if raw == 16 { return MouseButton::WheelUp(); }
+    if raw == 17 { return MouseButton::WheelDown(); }
+    if raw == 18 { return MouseButton::WheelLeft(); }
+    if raw == 19 { return MouseButton::WheelRight(); }
+    if raw == 20 { return MouseButton::Move(); }
+    MouseButton::Unknown(code: raw)
+}
+
+public fn modifier_code(modifier: Modifier) -> int {
+    match modifier {
+        Modifier::Shift => 1,
+        Modifier::Control => 2,
+        Modifier::Alt => 4,
+    }
+}
+
+public fn has_modifier(mask: int, modifier: Modifier) -> bool {
+    const code = modifier_code(modifier);
+    mask >= 0 && (mask / code) % 2 == 1
+}
+
+public fn event_from_native(
+    kind: int,
+    code: int,
+    x: int,
+    y: int,
+    button: int,
+    modifiers: int,
+    width: int,
+    height: int,
+) -> Event {
+    if kind == EVENT_KIND_KEY {
+        return Event::Key(key: key_from_code(code));
+    }
+    if kind == EVENT_KIND_RESIZE {
+        return Event::Resize(width: width, height: height);
+    }
+    if kind == EVENT_KIND_MOUSE {
+        return Event::Mouse(
+            x: x,
+            y: y,
+            button: mouse_button_from_code(button),
+            shift: has_modifier(modifiers, Modifier::Shift()),
+            control: has_modifier(modifiers, Modifier::Control()),
+            alt: has_modifier(modifiers, Modifier::Alt()),
+        );
+    }
+    Event::Idle()
+}
+
+fn nonnegative(value: int) -> int {
+    if value < 0 { 0 } else { value }
+}
+
+fn clamp(value: int, low: int, high: int) -> int {
+    if value < low { return low; }
+    if value > high { return high; }
+    value
+}
+
+public fn is_empty(area: Rect) -> bool {
+    area.width <= 0 || area.height <= 0
+}
+
+public fn contains(area: Rect, x: int, y: int) -> bool {
+    x >= area.x && y >= area.y &&
+    x - area.x < nonnegative(area.width) &&
+    y - area.y < nonnegative(area.height)
+}
+
+public fn inset(area: Rect, horizontal: int, vertical: int) -> Rect {
+    const area_width = nonnegative(area.width);
+    const area_height = nonnegative(area.height);
+    const left = clamp(horizontal, 0, area_width);
+    const top = clamp(vertical, 0, area_height);
+    const remaining_width = area_width - left;
+    const remaining_height = area_height - top;
+    const width = if left >= remaining_width { 0 } else { remaining_width - left };
+    const height = if top >= remaining_height { 0 } else { remaining_height - top };
+    Rect(x: area.x + left, y: area.y + top, width: width, height: height)
+}
+
+public fn center(area: Rect, width: int, height: int) -> Rect {
+    const area_width = nonnegative(area.width);
+    const area_height = nonnegative(area.height);
+    const result_width = clamp(width, 0, area_width);
+    const result_height = clamp(height, 0, area_height);
+    Rect(
+        x: area.x + (area_width - result_width) / 2,
+        y: area.y + (area_height - result_height) / 2,
+        width: result_width,
+        height: result_height,
+    )
+}
+
+public fn split_horizontal(area: Rect, first_width: int, gap: int) -> Rect[] {
+    const width = nonnegative(area.width);
+    const height = nonnegative(area.height);
+    const safe_gap = clamp(gap, 0, width);
+    const available = width - safe_gap;
+    const left_width = clamp(first_width, 0, available);
+    const right_width = available - left_width;
+    [
+        Rect(x: area.x, y: area.y, width: left_width, height: height),
+        Rect(
+            x: area.x + left_width + safe_gap,
+            y: area.y,
+            width: right_width,
+            height: height,
+        ),
+    ]
+}
+
+public fn split_vertical(area: Rect, first_height: int, gap: int) -> Rect[] {
+    const width = nonnegative(area.width);
+    const height = nonnegative(area.height);
+    const safe_gap = clamp(gap, 0, height);
+    const available = height - safe_gap;
+    const top_height = clamp(first_height, 0, available);
+    const bottom_height = available - top_height;
+    [
+        Rect(x: area.x, y: area.y, width: width, height: top_height),
+        Rect(
+            x: area.x,
+            y: area.y + top_height + safe_gap,
+            width: width,
+            height: bottom_height,
+        ),
+    ]
+}
+
+public fn grid_layout(
+    area: Rect,
+    columns: int,
+    rows: int,
+    horizontal_gap: int,
+    vertical_gap: int,
+) -> Rect[] {
+    var cells: Rect[] = [];
+    if columns <= 0 || rows <= 0 { return cells; }
+
+    const width = nonnegative(area.width);
+    const height = nonnegative(area.height);
+    const max_horizontal_gap = if columns > 1 { width / (columns - 1) } else { 0 };
+    const max_vertical_gap = if rows > 1 { height / (rows - 1) } else { 0 };
+    const safe_horizontal_gap = clamp(horizontal_gap, 0, max_horizontal_gap);
+    const safe_vertical_gap = clamp(vertical_gap, 0, max_vertical_gap);
+    const cell_space_width = width - safe_horizontal_gap * (columns - 1);
+    const cell_space_height = height - safe_vertical_gap * (rows - 1);
+    const base_width = cell_space_width / columns;
+    const base_height = cell_space_height / rows;
+    const extra_width = cell_space_width % columns;
+    const extra_height = cell_space_height % rows;
+
+    var row = 0;
+    while row < rows {
+        const cell_height = base_height + (if row < extra_height { 1 } else { 0 });
+        const y = area.y + row * base_height + clamp(row, 0, extra_height) + row * safe_vertical_gap;
+        var column = 0;
+        while column < columns {
+            const cell_width = base_width + (if column < extra_width { 1 } else { 0 });
+            const x = area.x + column * base_width + clamp(column, 0, extra_width) + column * safe_horizontal_gap;
+            cells.append(Rect(x: x, y: y, width: cell_width, height: cell_height));
+            column += 1;
+        }
+        row += 1;
+    }
+    cells
+}

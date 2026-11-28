@@ -1,0 +1,12 @@
+# Build outputs, caches and package archives
+target/
+*.cogb
+*.cogpkg
+.cog/
+
+# Only the release plugin is committed
+/build/*
+!/build/libcog_tui.so
+
+# Generated while running the examples
+/examples/*/cog.lock

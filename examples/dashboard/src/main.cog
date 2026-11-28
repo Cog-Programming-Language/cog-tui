@@ -1,0 +1,242 @@
+@!include("std")
+@!include("tui_lib")
+
+use tui from tui_lib;
+use tui_ffi;
+use time;
+
+fn style(foreground: tui::Color, bold: bool, reverse: bool) -> tui::Style {
+    var attributes: tui::Attribute[] = [];
+    if bold { attributes.append(tui::Attribute::Bold()); }
+    if reverse { attributes.append(tui::Attribute::Reverse()); }
+    tui::style_with_attributes(foreground, tui::Color::Default(), attributes)
+}
+
+fn screen_text(x: int, y: int, value: str, text_style: tui::Style) {
+    tui_ffi::styled_text(
+        x,
+        y,
+        value,
+        tui::color_code(text_style.foreground),
+        tui::color_code(text_style.background),
+        tui::style_flags(text_style),
+    )!!;
+}
+
+fn panel_text(window: int, x: int, y: int, value: str, text_style: tui::Style) {
+    tui_ffi::window_text(
+        window,
+        x,
+        y,
+        value,
+        tui::color_code(text_style.foreground),
+        tui::color_code(text_style.background),
+        tui::style_flags(text_style),
+    )!!;
+}
+
+fn panel_border(window: int, color: tui::Color) {
+    tui_ffi::window_border(window, tui::color_code(color), -1, 0)!!;
+}
+
+fn poll_event() -> tui::Event {
+    const kind = tui_ffi::poll_event()!!;
+    tui::event_from_native(
+        kind,
+        tui_ffi::event_code()!!,
+        tui_ffi::event_x()!!,
+        tui_ffi::event_y()!!,
+        tui_ffi::event_button()!!,
+        tui_ffi::event_modifiers()!!,
+        tui_ffi::width()!!,
+        tui_ffi::height()!!,
+    )
+}
+
+fn destroy_panels(left: int, detail: int, help: int) {
+    if left > 0 { tui_ffi::window_destroy(left)!!; }
+    if detail > 0 { tui_ffi::window_destroy(detail)!!; }
+    if help > 0 { tui_ffi::window_destroy(help)!!; }
+}
+
+fn create_panels(width: int, height: int) -> int[] {
+    const content = tui::Rect(x: 0, y: 1, width: width, height: height - 2);
+    const columns = tui::split_horizontal(content, width / 3, 1);
+    const left = columns[0]!!;
+    const right = columns[1]!!;
+    const right_parts = tui::split_vertical(right, right.height - 6, 1);
+    const detail = right_parts[0]!!;
+    const help = right_parts[1]!!;
+    [
+        tui_ffi::window_create(left.x, left.y, left.width, left.height)!!,
+        tui_ffi::window_create(detail.x, detail.y, detail.width, detail.height)!!,
+        tui_ffi::window_create(help.x, help.y, help.width, help.height)!!,
+    ]
+}
+
+fn draw_dashboard(
+    width: int,
+    height: int,
+    left_window: int,
+    detail_window: int,
+    help_window: int,
+    selected: int,
+    items: str[],
+    notice: str,
+) {
+    tui_ffi::clear()!!;
+    if width > 2 && height > 0 {
+        screen_text(2, 0, "COG TUI / ncursesw", style(tui::Color::Cyan(), true, false));
+    }
+
+    if width < 44 || height < 14 {
+        if width > 0 && height >= 2 {
+            const message = tui::center(
+                tui::Rect(x: 0, y: 1, width: width, height: height - 2),
+                22,
+                1,
+            );
+            screen_text(message.x, message.y, "Resize terminal to 44x14", style(tui::Color::Yellow(), true, false));
+        }
+        tui_ffi::present()!!;
+        return nil;
+    }
+
+    tui_ffi::window_clear(left_window)!!;
+    tui_ffi::window_clear(detail_window)!!;
+    tui_ffi::window_clear(help_window)!!;
+    panel_border(left_window, tui::Color::Cyan());
+    panel_border(detail_window, tui::Color::White());
+    panel_border(help_window, tui::Color::Magenta());
+    panel_text(left_window, 2, 0, "SECTIONS", style(tui::Color::Cyan(), true, false));
+    panel_text(detail_window, 2, 0, "DETAIL", style(tui::Color::White(), true, false));
+    panel_text(help_window, 2, 0, "KEYS", style(tui::Color::Magenta(), true, false));
+
+    var index = 0;
+    while index < items.len() {
+        var item_style = style(tui::Color::White(), false, false);
+        var marker = "  ";
+        if index == selected {
+            item_style = style(tui::Color::Black(), true, true);
+            marker = "> ";
+        }
+        panel_text(left_window, 2, index + 2, marker + (items[index] as str), item_style);
+        index += 1;
+    }
+
+    var lines: str[] = [];
+    if selected == 0 {
+        lines = ["Native C + ncursesw", "Cog owns the layout", "Three managed panels", "Synchronous event loop"];
+    } else if selected == 1 {
+        lines = ["Arrows or j/k move", "Enter selects", "Escape or q exits", "Resize rebuilds layout"];
+    } else if selected == 2 {
+        lines = ["Rect is pure Cog data", "Split clamps sizes", "Center fits the area", "No terminal calls here"];
+    } else if selected == 3 {
+        lines = ["Color is a Cog enum", "Style maps to C ints", "Bold/reverse are flags", "Low color depth falls back"];
+    } else {
+        lines = ["Handles stay in C", "Maximum: 32 windows", "Raise changes z-order", "Close frees every window"];
+    }
+
+    index = 0;
+    while index < lines.len() {
+        panel_text(detail_window, 2, index + 2, lines[index] as str, style(tui::Color::White(), false, false));
+        index += 1;
+    }
+
+    panel_text(help_window, 2, 1, "UP/DOWN  move", style(tui::Color::White(), false, false));
+    panel_text(help_window, 2, 2, "ENTER    select", style(tui::Color::White(), false, false));
+    panel_text(help_window, 2, 3, "Q / ESC  quit", style(tui::Color::White(), false, false));
+    screen_text(2, height - 1, notice, style(tui::Color::Yellow(), false, false));
+    tui_ffi::present()!!;
+}
+
+fn main() {
+    tui_ffi::open()!!;
+    defer { tui_ffi::close()!!; }
+
+    const items = ["Overview", "Events", "Layout", "Styles", "Windows"];
+    var left_window = 0;
+    var detail_window = 0;
+    var help_window = 0;
+    var last_width = -1;
+    var last_height = -1;
+    var list_state = tui::list_state_empty();
+    var notice = "Resize, then explore the panels";
+    if tui_ffi::mouse_available()!! == 0 {
+        notice = "Mouse unavailable; arrows or j/k work";
+    }
+    var running = true;
+
+    while running {
+        const event = poll_event();
+        const width = tui_ffi::width()!!;
+        const height = tui_ffi::height()!!;
+        if width != last_width || height != last_height {
+            destroy_panels(left_window, detail_window, help_window);
+            left_window = 0;
+            detail_window = 0;
+            help_window = 0;
+            if width >= 44 && height >= 14 {
+                const panels = create_panels(width, height);
+                left_window = panels[0]!!;
+                detail_window = panels[1]!!;
+                help_window = panels[2]!!;
+            }
+            last_width = width;
+            last_height = height;
+        }
+
+        when event is tui::Event::Key(key) {
+            when key is tui::Key::Escape { running = false; }
+            when key is tui::Key::Up {
+                list_state = tui::list_state_move(list_state, -1, items.len(), items.len());
+            }
+            when key is tui::Key::Down {
+                list_state = tui::list_state_move(list_state, 1, items.len(), items.len());
+            }
+            when key is tui::Key::Enter {
+                notice = $"Selected: {items[list_state.selected] as str}";
+            }
+            when key is tui::Key::Character(codepoint) {
+                if codepoint == 113 || codepoint == 81 { running = false; }
+                if codepoint == 107 || codepoint == 119 {
+                    list_state = tui::list_state_move(list_state, -1, items.len(), items.len());
+                }
+                if codepoint == 106 || codepoint == 115 {
+                    list_state = tui::list_state_move(list_state, 1, items.len(), items.len());
+                }
+            }
+        }
+        when event is tui::Event::Resize(width, height) {
+            notice = $"Layout updated: {width}x{height}";
+        }
+        when event is tui::Event::Mouse(x, y, button, shift, control, alt) {
+            var select_item = false;
+            when button is tui::MouseButton::LeftPress { select_item = true; }
+            when button is tui::MouseButton::LeftClick { select_item = true; }
+            if select_item {
+                const content = tui::Rect(x: 0, y: 1, width: width, height: height - 2);
+                const columns = tui::split_horizontal(content, width / 3, 1);
+                const left = columns[0]!!;
+                const row = y - left.y - 2;
+                if tui::contains(left, x, y) && row >= 0 && row < items.len() {
+                    list_state = tui::list_state_select(list_state, row, items.len(), items.len());
+                }
+            }
+            if shift || control || alt { notice = "Mouse modifier pressed"; }
+        }
+        draw_dashboard(
+            width,
+            height,
+            left_window,
+            detail_window,
+            help_window,
+            list_state.selected,
+            items,
+            notice,
+        );
+        if running {
+            time::sleep(0.03)!!;
+        }
+    }
+}

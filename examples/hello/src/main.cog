@@ -1,0 +1,52 @@
+@!include("std")
+@!include("tui_lib")
+
+use tui from tui_lib;
+use tui_ffi;
+use time;
+
+fn poll_key() -> tui::Key {
+    tui::key_from_code(tui_ffi::poll_key()!!)
+}
+
+fn text(x: int, y: int, value: str, color: tui::Color) {
+    tui_ffi::text(x, y, value, tui::color_code(color))!!;
+}
+
+fn border(x: int, y: int, width: int, height: int, color: tui::Color) {
+    tui_ffi::border(x, y, width, height, tui::color_code(color))!!;
+}
+
+fn draw_frame() {
+    const width: int = tui_ffi::width()!!;
+    const height: int = tui_ffi::height()!!;
+    tui_ffi::clear()!!;
+    if width >= 20 && height >= 8 {
+        border(1, 1, width - 2, height - 2, tui::Color::Cyan());
+        text(3, 3, "Cog TUI / ncursesw", tui::Color::White());
+        text(3, 5, "Press q or Esc to exit", tui::Color::Yellow());
+    } else if width >= 1 && height >= 1 {
+        text(0, 0, "Resize terminal to at least 20x8", tui::Color::Default());
+    }
+}
+
+fn main() {
+    tui_ffi::open()!!;
+    defer { tui_ffi::close()!!; }
+
+    var running: bool = true;
+    while running {
+        const key = poll_key();
+        when key is tui::Key::Escape { running = false; }
+        when key is tui::Key::Character(codepoint) {
+            if codepoint == 113 || codepoint == 81 { running = false; }
+        }
+        // A failure propagated from draw_frame() still reaches this function's
+        // defer, even though the native !! was evaluated in the helper.
+        draw_frame();
+        tui_ffi::present()!!;
+        if running {
+            time::sleep(0.03)!!;
+        }
+    }
+}

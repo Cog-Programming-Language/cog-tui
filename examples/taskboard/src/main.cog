@@ -1,0 +1,591 @@
+@!include("std")
+@!include("tui_lib")
+
+use bytes;
+use collections from std;
+use err::Error;
+use fmt;
+use fs;
+use io;
+use process;
+use str::{builder, build, contains, split, trim};
+use time;
+use tui from tui_lib;
+use tui_ffi;
+
+const MODE_BROWSE = 0;
+const MODE_ADD = 1;
+const MODE_EDIT = 2;
+const MODE_SEARCH = 3;
+const MODE_DELETE = 4;
+const FILTER_ALL = 0;
+const FILTER_OPEN = 1;
+const FILTER_DONE = 2;
+const MIN_WIDTH = 60;
+const MIN_HEIGHT = 16;
+const MAX_INPUT_CHARS = 120;
+
+struct Todo {
+    title: str,
+    done: bool,
+}
+
+fn style(
+    foreground: tui::Color,
+    bold: bool,
+    dim: bool,
+    reverse: bool,
+) -> tui::Style {
+    tui::Style(
+        foreground: foreground,
+        background: tui::Color::Default(),
+        bold: bold,
+        dim: dim,
+        underline: false,
+        reverse: reverse,
+        blink: false,
+    )
+}
+
+fn screen_text(x: int, y: int, value: str, text_style: tui::Style) {
+    tui_ffi::styled_text(
+        x,
+        y,
+        value,
+        tui::color_code(text_style.foreground),
+        tui::color_code(text_style.background),
+        tui::style_flags(text_style),
+    )!!;
+}
+
+fn panel_text(window: int, x: int, y: int, value: str, text_style: tui::Style) {
+    tui_ffi::window_text(
+        window,
+        x,
+        y,
+        value,
+        tui::color_code(text_style.foreground),
+        tui::color_code(text_style.background),
+        tui::style_flags(text_style),
+    )!!;
+}
+
+fn panel_border(window: int, color: tui::Color) {
+    tui_ffi::window_border(window, tui::color_code(color), -1, 0)!!;
+}
+
+fn poll_event() -> tui::Event {
+    const kind = tui_ffi::poll_event()!!;
+    tui::event_from_native(
+        kind,
+        tui_ffi::event_code()!!,
+        tui_ffi::event_x()!!,
+        tui_ffi::event_y()!!,
+        tui_ffi::event_button()!!,
+        tui_ffi::event_modifiers()!!,
+        tui_ffi::width()!!,
+        tui_ffi::height()!!,
+    )
+}
+
+fn storage_path() -> str {
+    const home = (process::env("HOME") ?! ".") as str;
+    home + "/.cog-tui-tasks.txt"
+}
+
+fn task_at(tasks: collections::Map[int, Todo], id: int) -> Todo {
+    tasks.get(id) ?! Todo(title: "", done: false)
+}
+
+fn load_tasks(path: str) -> collections::Map[int, Todo] {
+    // a+ creates an empty file at first launch without truncating existing work.
+    const file = io::open(path, "a+", 0)!!;
+    defer { io::close(file)!!; }
+
+    const metadata = fs::metadata(path)!!;
+    const size = metadata.len as int;
+    var data = bytes::new(size)!!;
+    var offset = 0;
+    while offset < size {
+        const count = io::read_into(file, data, offset, size - offset)!!;
+        if count == 0 { break; }
+        offset += count;
+    }
+
+    const text = bytes::to_str(data, 0, offset)!!;
+    var tasks = collections::Map::new[int, Todo]();
+    var next_id = 1;
+    if text == "" { return tasks; }
+
+    const lines = split(text, "\n")!!;
+    for index in 0..len(lines) {
+        const line = lines[index] as str;
+        if line == "" { continue; }
+        const line_bytes = bytes::from_str(line)!!;
+        const length = bytes::len(line_bytes)!!;
+        if length < 4 { return Error::InvalidArgument("task file record"); }
+
+        const marker = bytes::to_str(line_bytes, 0, 4)!!;
+        var title_end = length;
+        if bytes::get(line_bytes, title_end - 1)!! == 13 { title_end -= 1; }
+        if title_end <= 4 { return Error::InvalidArgument("empty task title"); }
+        const title = bytes::to_str(line_bytes, 4, title_end - 4)!!;
+
+        if marker == "[ ] " {
+            tasks.set(next_id, Todo(title: title, done: false));
+        } else if marker == "[x] " {
+            tasks.set(next_id, Todo(title: title, done: true));
+        } else {
+            return Error::InvalidArgument("task file marker");
+        }
+        next_id += 1;
+    }
+    tasks
+}
+
+fn save_tasks(path: str, tasks: collections::Map[int, Todo]) -> nil {
+    var output = builder()!!;
+    for id in tasks.keys() {
+        const task = task_at(tasks, id);
+        var marker = "[ ] ";
+        if task.done { marker = "[x] "; }
+        fmt::write(output, "{}", marker)!!;
+        fmt::write(output, "{}", task.title)!!;
+        fmt::write(output, "{}", "\n")!!;
+    }
+    const text = build(output)!!;
+    const data = bytes::from_str(text)!!;
+    const file = io::open(path, "w", 4096)!!;
+    defer { io::close(file)!!; }
+    io::write_all(file, data, 0, bytes::len(data)!!)!!;
+    io::flush(file)!!;
+}
+
+fn visible_ids(
+    tasks: collections::Map[int, Todo],
+    filter: int,
+    query: str,
+) -> int[] {
+    var result: int[] = [];
+    for id in tasks.keys() {
+        const task = task_at(tasks, id);
+        var include = true;
+        if filter == FILTER_OPEN && task.done { include = false; }
+        if filter == FILTER_DONE && !task.done { include = false; }
+        if query != "" && !contains(task.title, query)!! { include = false; }
+        if include { result.append(id); }
+    }
+    result
+}
+
+fn count_done(tasks: collections::Map[int, Todo]) -> int {
+    var done = 0;
+    for id in tasks.keys() {
+        if task_at(tasks, id).done { done += 1; }
+    }
+    done
+}
+
+fn filter_name(filter: int) -> str {
+    if filter == FILTER_OPEN { return "OPEN"; }
+    if filter == FILTER_DONE { return "DONE"; }
+    "ALL"
+}
+
+fn create_panels(width: int, height: int) -> int[] {
+    const content = tui::Rect(x: 0, y: 1, width: width, height: height - 2);
+    const columns = tui::split_horizontal(content, width / 2, 1);
+    const left = columns[0]!!;
+    const right = columns[1]!!;
+    [
+        tui_ffi::window_create(left.x, left.y, left.width, left.height)!!,
+        tui_ffi::window_create(right.x, right.y, right.width, right.height)!!,
+    ]
+}
+
+fn destroy_panels(list: int, detail: int) {
+    if list > 0 { tui_ffi::window_destroy(list)!!; }
+    if detail > 0 { tui_ffi::window_destroy(detail)!!; }
+}
+
+fn footer_text(
+    mode: int,
+    input: tui::TextInput,
+    notice: str,
+) -> str {
+    if mode == MODE_ADD {
+        return "Add task: " + tui::text_input_display(input) + "  [Enter save, Esc cancel]";
+    }
+    if mode == MODE_EDIT {
+        return "Edit task: " + tui::text_input_display(input) + "  [Enter save, Esc cancel]";
+    }
+    if mode == MODE_SEARCH {
+        return "Search: " + tui::text_input_display(input) + "  [Enter apply, Esc cancel]";
+    }
+    if mode == MODE_DELETE {
+        return "Delete selected task?  y confirm, n/Esc cancel";
+    }
+    notice + "  |  a add  e edit  Enter/Space done  d delete  / search  Tab filter  q quit"
+}
+
+fn draw_board(
+    width: int,
+    height: int,
+    list_window: int,
+    detail_window: int,
+    tasks: collections::Map[int, Todo],
+    visible: int[],
+    selected: int,
+    scroll: int,
+    page_size: int,
+    filter: int,
+    query: str,
+    notice: str,
+    mode: int,
+    input: tui::TextInput,
+    mouse_enabled: bool,
+) -> nil {
+    tui_ffi::clear()!!;
+    if width < MIN_WIDTH || height < MIN_HEIGHT {
+        if width > 2 && height > 0 {
+            screen_text(2, 0, "COG TASKBOARD", style(tui::Color::Cyan(), true, false, false));
+        }
+        if width > 2 && height > 2 {
+            screen_text(2, 2, "Resize terminal to at least 60x16", style(tui::Color::Yellow(), true, false, false));
+        }
+        if height > 1 {
+            screen_text(1, height - 1, "q quits", style(tui::Color::White(), false, false, false));
+        }
+        tui_ffi::present()!!;
+        return nil;
+    }
+
+    tui_ffi::window_clear(list_window)!!;
+    tui_ffi::window_clear(detail_window)!!;
+    panel_border(list_window, tui::Color::Cyan());
+    panel_border(detail_window, tui::Color::White());
+    screen_text(2, 0, "COG TASKBOARD", style(tui::Color::Cyan(), true, false, false));
+
+    panel_text(
+        list_window,
+        2,
+        0,
+        "TASKS / " + filter_name(filter),
+        style(tui::Color::Cyan(), true, false, false),
+    );
+    panel_text(
+        list_window,
+        2,
+        1,
+        $"{visible.len()} shown / {tasks.len()} total",
+        style(tui::Color::White(), false, true, false),
+    );
+    if query != "" {
+        panel_text(list_window, 2, 2, "Search: " + query, style(tui::Color::Yellow(), false, false, false));
+    }
+
+    var row = 0;
+    var index = scroll;
+    while row < page_size && index < visible.len() {
+        const id = visible[index]!!;
+        const task = task_at(tasks, id);
+        var marker = "[ ] ";
+        if task.done { marker = "[x] "; }
+        var prefix = "    ";
+        var foreground = tui::Color::White();
+        var reverse = false;
+        if index == selected {
+            prefix = "> ";
+            reverse = true;
+        }
+        if task.done { foreground = tui::Color::Green(); }
+        panel_text(
+            list_window,
+            2,
+            row + 3,
+            prefix + marker + task.title,
+            style(foreground, index == selected, task.done, reverse),
+        );
+        row += 1;
+        index += 1;
+    }
+    if visible.len() == 0 {
+        panel_text(list_window, 2, 3, "No matching tasks. Press a to add one.", style(tui::Color::Yellow(), false, false, false));
+    }
+
+    const done = count_done(tasks);
+    const open = tasks.len() - done;
+    panel_text(detail_window, 2, 0, "OVERVIEW", style(tui::Color::White(), true, false, false));
+    panel_text(detail_window, 2, 2, $"Open: {open}", style(tui::Color::Yellow(), true, false, false));
+    panel_text(detail_window, 2, 3, $"Done: {done} / {tasks.len()}", style(tui::Color::Green(), false, false, false));
+    panel_text(detail_window, 2, 5, "SELECTED TASK", style(tui::Color::Cyan(), true, false, false));
+    if visible.len() > 0 {
+        const id = visible[selected]!!;
+        const task = task_at(tasks, id);
+        panel_text(detail_window, 2, 6, task.title, style(tui::Color::White(), true, false, false));
+        var state = "Open";
+        if task.done { state = "Completed"; }
+        panel_text(detail_window, 2, 7, state, style(tui::Color::Green(), false, false, false));
+    } else {
+        panel_text(detail_window, 2, 6, "-", style(tui::Color::White(), false, true, false));
+    }
+    panel_text(detail_window, 2, 9, "Enter/Space  toggle", style(tui::Color::White(), false, false, false));
+    panel_text(detail_window, 2, 10, "a add   e edit", style(tui::Color::White(), false, false, false));
+    panel_text(detail_window, 2, 11, "d delete   / search", style(tui::Color::White(), false, false, false));
+    panel_text(detail_window, 2, 12, "Tab changes filter", style(tui::Color::White(), false, false, false));
+    if mouse_enabled {
+        panel_text(detail_window, 2, 14, "Mouse click selects", style(tui::Color::Magenta(), false, true, false));
+    }
+
+    screen_text(1, height - 1, footer_text(mode, input, notice), style(tui::Color::Yellow(), false, false, false));
+    tui_ffi::present()!!;
+}
+
+fn main() -> nil {
+    const path = storage_path();
+    var tasks = load_tasks(path)!!;
+    var next_id = tasks.len() + 1;
+
+    tui_ffi::open()!!;
+    defer { tui_ffi::close()!!; }
+
+    var list_window = 0;
+    var detail_window = 0;
+    var last_width = -1;
+    var last_height = -1;
+    var list_state = tui::list_state_empty();
+    var filter = FILTER_ALL;
+    var query = "";
+    var notice = "Saved in " + path;
+    var mode = MODE_BROWSE;
+    var input = tui::text_input_empty();
+    var edit_id = 0;
+    var running = true;
+    const mouse_enabled = tui_ffi::mouse_available()!! != 0;
+
+    while running {
+        const event = poll_event();
+        const width = tui_ffi::width()!!;
+        const height = tui_ffi::height()!!;
+        var page_size = height - 6;
+        if page_size < 1 { page_size = 1; }
+        const before = visible_ids(tasks, filter, query);
+
+        if width != last_width || height != last_height {
+            destroy_panels(list_window, detail_window);
+            list_window = 0;
+            detail_window = 0;
+            if width >= MIN_WIDTH && height >= MIN_HEIGHT {
+                const panels = create_panels(width, height);
+                list_window = panels[0]!!;
+                detail_window = panels[1]!!;
+            }
+            last_width = width;
+            last_height = height;
+            notice = $"Terminal {width}x{height}";
+        }
+
+        when event is tui::Event::Key(key) {
+            if mode == MODE_BROWSE {
+                when key is tui::Key::Character(codepoint) {
+                    if codepoint == 113 || codepoint == 81 { running = false; }
+                    if codepoint == 97 || codepoint == 65 {
+                        mode = MODE_ADD;
+                        input = tui::text_input_empty();
+                    }
+                    if codepoint == 101 || codepoint == 69 {
+                        if before.len() > 0 {
+                            edit_id = before[list_state.selected]!!;
+                            input = tui::text_input_from_str(task_at(tasks, edit_id).title);
+                            mode = MODE_EDIT;
+                        }
+                    }
+                    if codepoint == 100 || codepoint == 68 {
+                        if before.len() > 0 {
+                            edit_id = before[list_state.selected]!!;
+                            mode = MODE_DELETE;
+                            notice = "Confirm task deletion";
+                        }
+                    }
+                    if codepoint == 47 {
+                        input = tui::text_input_from_str(query);
+                        mode = MODE_SEARCH;
+                    }
+                    if codepoint == 32 || codepoint == 120 || codepoint == 88 {
+                        if before.len() > 0 {
+                            const id = before[list_state.selected]!!;
+                            const old = task_at(tasks, id);
+                            tasks.set(id, Todo(title: old.title, done: !old.done));
+                            save_tasks(path, tasks)!!;
+                            notice = "Task saved";
+                        }
+                    }
+                    if codepoint == 106 {
+                        list_state = tui::list_state_move(list_state, 1, before.len(), page_size);
+                    }
+                    if codepoint == 107 {
+                        list_state = tui::list_state_move(list_state, -1, before.len(), page_size);
+                    }
+                }
+                when key is tui::Key::Up {
+                    list_state = tui::list_state_move(list_state, -1, before.len(), page_size);
+                }
+                when key is tui::Key::Down {
+                    list_state = tui::list_state_move(list_state, 1, before.len(), page_size);
+                }
+                when key is tui::Key::PageUp {
+                    list_state = tui::list_state_move(list_state, -page_size, before.len(), page_size);
+                }
+                when key is tui::Key::PageDown {
+                    list_state = tui::list_state_move(list_state, page_size, before.len(), page_size);
+                }
+                when key is tui::Key::Home {
+                    list_state = tui::list_state_select(list_state, 0, before.len(), page_size);
+                }
+                when key is tui::Key::End {
+                    list_state = tui::list_state_select(list_state, before.len() - 1, before.len(), page_size);
+                }
+                when key is tui::Key::Enter {
+                    if before.len() > 0 {
+                        const id = before[list_state.selected]!!;
+                        const old = task_at(tasks, id);
+                        tasks.set(id, Todo(title: old.title, done: !old.done));
+                        save_tasks(path, tasks)!!;
+                        notice = "Task saved";
+                    }
+                }
+                when key is tui::Key::Tab {
+                    if filter == FILTER_DONE { filter = FILTER_ALL; }
+                    else { filter += 1; }
+                    list_state = tui::list_state_empty();
+                    notice = "Filter: " + filter_name(filter);
+                }
+                when key is tui::Key::Escape {
+                    if query != "" {
+                        query = "";
+                        list_state = tui::list_state_empty();
+                        notice = "Search cleared";
+                    } else {
+                        running = false;
+                    }
+                }
+                when key is tui::Key::Delete {
+                    if before.len() > 0 {
+                        edit_id = before[list_state.selected]!!;
+                        mode = MODE_DELETE;
+                    }
+                }
+            } else if mode == MODE_DELETE {
+                when key is tui::Key::Character(codepoint) {
+                    if codepoint == 121 || codepoint == 89 {
+                        tasks.remove(edit_id)!!;
+                        save_tasks(path, tasks)!!;
+                        mode = MODE_BROWSE;
+                        notice = "Task deleted and saved";
+                    }
+                    if codepoint == 110 || codepoint == 78 {
+                        mode = MODE_BROWSE;
+                        notice = "Delete cancelled";
+                    }
+                }
+                when key is tui::Key::Escape {
+                    mode = MODE_BROWSE;
+                    notice = "Delete cancelled";
+                }
+            } else {
+                when key is tui::Key::Character(codepoint) {
+                    if codepoint >= 32 && !(codepoint >= 127 && codepoint <= 159) &&
+                       codepoint <= 1114111 &&
+                       !(codepoint >= 55296 && codepoint <= 57343) &&
+                       input.characters.len() < MAX_INPUT_CHARS {
+                        input = tui::text_input_insert(input, tui::codepoint_text(codepoint)!!);
+                    }
+                }
+                when key is tui::Key::Backspace { input = tui::text_input_backspace(input); }
+                when key is tui::Key::Delete { input = tui::text_input_delete(input); }
+                when key is tui::Key::Left { input = tui::text_input_left(input); }
+                when key is tui::Key::Right { input = tui::text_input_right(input); }
+                when key is tui::Key::Escape {
+                    mode = MODE_BROWSE;
+                    notice = "Input cancelled";
+                }
+                when key is tui::Key::Enter {
+                    const value = trim(tui::text_input_value(input))!!;
+                    if mode == MODE_SEARCH {
+                        query = value;
+                        list_state = tui::list_state_empty();
+                        mode = MODE_BROWSE;
+                        notice = if query == "" { "Search cleared" } else { "Search applied" };
+                    } else if value == "" {
+                        notice = "Task title cannot be empty";
+                    } else if mode == MODE_ADD {
+                        tasks.set(next_id, Todo(title: value, done: false));
+                        next_id += 1;
+                        save_tasks(path, tasks)!!;
+                        filter = FILTER_ALL;
+                        query = "";
+                        list_state = tui::list_state_select(
+                            list_state,
+                            tasks.len() - 1,
+                            tasks.len(),
+                            page_size,
+                        );
+                        mode = MODE_BROWSE;
+                        notice = "Task added and saved";
+                    } else if mode == MODE_EDIT {
+                        const old = task_at(tasks, edit_id);
+                        tasks.set(edit_id, Todo(title: value, done: old.done));
+                        save_tasks(path, tasks)!!;
+                        mode = MODE_BROWSE;
+                        notice = "Task updated and saved";
+                    }
+                }
+            }
+        }
+
+        when event is tui::Event::Mouse(x, y, button, shift, control, alt) {
+            if mode == MODE_BROWSE && before.len() > 0 && width >= MIN_WIDTH {
+                var choose = false;
+                when button is tui::MouseButton::LeftPress { choose = true; }
+                when button is tui::MouseButton::LeftClick { choose = true; }
+                if choose {
+                    const area = tui::Rect(x: 0, y: 1, width: width, height: height - 2);
+                    const columns = tui::split_horizontal(area, width / 2, 1);
+                    const list = columns[0]!!;
+                    const row = y - list.y - 3 + list_state.scroll;
+                    if tui::contains(list, x, y) && row >= 0 && row < before.len() {
+                        list_state = tui::list_state_select(list_state, row, before.len(), page_size);
+                        notice = "Task selected";
+                    }
+                }
+            }
+        }
+
+        const visible = visible_ids(tasks, filter, query);
+        list_state = tui::list_state_select(
+            list_state,
+            list_state.selected,
+            visible.len(),
+            page_size,
+        );
+
+        draw_board(
+            width,
+            height,
+            list_window,
+            detail_window,
+            tasks,
+            visible,
+            list_state.selected,
+            list_state.scroll,
+            page_size,
+            filter,
+            query,
+            notice,
+            mode,
+            input,
+            mouse_enabled,
+        );
+        if running { time::sleep(0.03)!!; }
+    }
+}

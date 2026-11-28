@@ -1,0 +1,489 @@
+@!include("std")
+@!include("tui_lib")
+
+use async::fs as async_fs;
+use bytes;
+use err::Error;
+use fs;
+use io;
+use process;
+use time;
+use tui from tui_lib;
+use tui_ffi;
+
+const MIN_WIDTH = 60;
+const MIN_HEIGHT = 16;
+const MAX_DOCUMENT_BYTES = 262144;
+const MAX_DOCUMENT_LINES = 8192;
+const MAX_LINE_CHARACTERS = 700;
+const FOCUS_EDITOR = 0;
+const FOCUS_HELP = 1;
+
+fn style(
+    foreground: tui::Color,
+    bold: bool,
+    dim: bool,
+    reverse: bool,
+) -> tui::Style {
+    tui::Style(
+        foreground: foreground,
+        background: tui::Color::Default(),
+        bold: bold,
+        dim: dim,
+        underline: false,
+        reverse: reverse,
+        blink: false,
+    )
+}
+
+fn screen_text(x: int, y: int, value: str, text_style: tui::Style) {
+    tui_ffi::styled_text(
+        x,
+        y,
+        value,
+        tui::color_code(text_style.foreground),
+        tui::color_code(text_style.background),
+        tui::style_flags(text_style),
+    )!!;
+}
+
+fn panel_text(window: int, x: int, y: int, value: str, text_style: tui::Style) {
+    tui_ffi::window_text(
+        window,
+        x,
+        y,
+        value,
+        tui::color_code(text_style.foreground),
+        tui::color_code(text_style.background),
+        tui::style_flags(text_style),
+    )!!;
+}
+
+fn panel_border(window: int, color: tui::Color) {
+    tui_ffi::window_border(window, tui::color_code(color), -1, 0)!!;
+}
+
+fn poll_event() -> tui::Event {
+    const kind = tui_ffi::poll_event()!!;
+    tui::event_from_native(
+        kind,
+        tui_ffi::event_code()!!,
+        tui_ffi::event_x()!!,
+        tui_ffi::event_y()!!,
+        tui_ffi::event_button()!!,
+        tui_ffi::event_modifiers()!!,
+        tui_ffi::width()!!,
+        tui_ffi::height()!!,
+    )
+}
+
+fn storage_path() -> str {
+    const home = (process::env("HOME") ?! ".") as str;
+    home + "/.cog-tui-note.txt"
+}
+
+fn validate_document(value: str) -> nil {
+    const area = tui::text_area_from_str(value);
+    const lines = tui::text_area_line_count(area);
+    if lines > MAX_DOCUMENT_LINES { return Error::InvalidArgument("note has too many lines"); }
+    var line = 0;
+    while line < lines {
+        var length = 0;
+        for character in tui::text_area_line(area, line) { length += 1; }
+        if length > MAX_LINE_CHARACTERS {
+            return Error::InvalidArgument("note line exceeds 700 Unicode characters");
+        }
+        line += 1;
+    }
+    nil
+}
+
+fn load_document(path: str) -> str {
+    // a+ creates the note once but never truncates a previous save.
+    const file = io::open(path, "a+", 0)!!;
+    defer { io::close(file)!!; }
+    const metadata = fs::metadata(path)!!;
+    const size = metadata.len as int;
+    if size > MAX_DOCUMENT_BYTES { return Error::InvalidArgument("note exceeds 256 KiB"); }
+    var data = bytes::new(size)!!;
+    var offset = 0;
+    while offset < size {
+        const count = io::read_into(file, data, offset, size - offset)!!;
+        if count == 0 { break; }
+        offset += count;
+    }
+    const value = bytes::to_str(data, 0, offset)!!;
+    validate_document(value)!!;
+    value
+}
+
+fn write_temporary(path: str, value: str) -> nil {
+    const file = io::open(path, "w", 0)!!;
+    defer { io::close(file)!!; }
+    const data = bytes::from_str(value)!!;
+    io::write_all(file, data, 0, bytes::len(data)!!)!!;
+}
+
+@async fn save_document(path: str, value: str) -> nil {
+    const temporary = path + ".tmp";
+    write_temporary(temporary, value)!!;
+    await async_fs::rename(temporary, path)!!;
+}
+
+fn create_panels(width: int, height: int) -> int[] {
+    const area = tui::Rect(x: 0, y: 1, width: width, height: height - 2);
+    const cells = tui::grid_layout(area, 2, 1, 1, 0);
+    const editor = cells[0]!!;
+    const help = cells[1]!!;
+    [
+        tui_ffi::window_create(editor.x, editor.y, editor.width, editor.height)!!,
+        tui_ffi::window_create(help.x, help.y, help.width, help.height)!!,
+    ]
+}
+
+fn destroy_panels(editor: int, help: int) {
+    if editor != 0 { tui_ffi::window_destroy(editor)!!; }
+    if help != 0 { tui_ffi::window_destroy(help)!!; }
+}
+
+fn line_characters(value: str) -> int {
+    var count = 0;
+    for character in value { count += 1; }
+    count
+}
+
+fn draw_note(
+    width: int,
+    height: int,
+    editor_window: int,
+    help_window: int,
+    area: tui::TextArea,
+    line_view: tui::ListState,
+    help_view: tui::ListState,
+    focus: tui::FocusState,
+    dirty: bool,
+    confirming_quit: bool,
+    notice: str,
+) -> nil {
+    tui_ffi::clear()!!;
+    if width < MIN_WIDTH || height < MIN_HEIGHT {
+        if width > 2 && height > 0 {
+            screen_text(2, 0, "COG NOTES", style(tui::Color::Cyan(), true, false, false));
+        }
+        if width > 2 && height > 2 {
+            screen_text(2, 2, "Resize terminal to at least 60x16", style(tui::Color::Yellow(), true, false, false));
+        }
+        if height > 1 {
+            screen_text(1, height - 1, "Ctrl-Q quits", style(tui::Color::White(), false, false, false));
+        }
+        tui_ffi::present()!!;
+        return nil;
+    }
+
+    tui_ffi::window_clear(editor_window)!!;
+    tui_ffi::window_clear(help_window)!!;
+    panel_border(
+        editor_window,
+        if focus.focused == FOCUS_EDITOR { tui::Color::Cyan() } else { tui::Color::White() },
+    );
+    panel_border(
+        help_window,
+        if focus.focused == FOCUS_HELP { tui::Color::Yellow() } else { tui::Color::White() },
+    );
+    screen_text(2, 0, "COG NOTES", style(tui::Color::Cyan(), true, false, false));
+
+    const editor_title = if dirty { "NOTE / EDIT  *" } else { "NOTE / EDIT" };
+    panel_text(editor_window, 2, 0, editor_title, style(tui::Color::Cyan(), true, false, false));
+    panel_text(
+        editor_window,
+        2,
+        1,
+        $"{tui::text_area_line_count(area)} lines  Ctrl-S saves",
+        style(tui::Color::White(), false, true, false),
+    );
+
+    const cells = tui::grid_layout(
+        tui::Rect(x: 0, y: 1, width: width, height: height - 2),
+        2,
+        1,
+        1,
+        0,
+    );
+    const editor_rect = cells[0]!!;
+    const page_size = editor_rect.height - 4;
+    const line_count = tui::text_area_line_count(area);
+    const line_state = tui::list_state_select(
+        line_view,
+        tui::text_area_cursor_line(area),
+        line_count,
+        page_size,
+    );
+    const available_characters = editor_rect.width - 9;
+    var horizontal_scroll = 0;
+    if available_characters > 1 && tui::text_area_cursor_column(area) >= available_characters {
+        horizontal_scroll = tui::text_area_cursor_column(area) - available_characters + 1;
+    }
+    var row = 0;
+    var line = line_state.scroll;
+    while row < page_size && line < line_count {
+        const line_number = line + 1;
+        const content = tui::text_area_line_display_window(
+            area,
+            line,
+            horizontal_scroll,
+            available_characters,
+        );
+        var line_style = style(tui::Color::White(), false, false, false);
+        if line == line_state.selected {
+            line_style = style(tui::Color::White(), true, true, false);
+        }
+        panel_text(editor_window, 2, row + 3, $"{line_number}  {content}", line_style);
+        row += 1;
+        line += 1;
+    }
+    if available_characters <= 1 {
+        panel_text(editor_window, 2, 2, "Narrow editor viewport", style(tui::Color::Yellow(), false, false, false));
+    }
+
+    panel_text(help_window, 2, 0, "KEYS / HELP", style(tui::Color::Yellow(), true, false, false));
+    const help = [
+        "Tab / Shift-Tab  switch pane",
+        "Arrows           move cursor",
+        "Home / End       line boundary",
+        "Enter            new line",
+        "Backspace/Delete edit text",
+        "Ctrl-S           save atomically",
+        "Ctrl-Q           quit",
+        "Unsaved changes ask first",
+        "UTF-8 cursor counts scalars",
+        "700 characters per line",
+        "256 KiB document limit",
+    ];
+    var help_row = 0;
+    var help_index = help_view.scroll;
+    while help_row < page_size && help_index < help.len() {
+        var help_style = style(tui::Color::White(), false, false, false);
+        if help_index == help_view.selected {
+            help_style = style(tui::Color::Yellow(), true, false, false);
+        }
+        panel_text(help_window, 2, help_row + 2, help[help_index] as str, help_style);
+        help_row += 1;
+        help_index += 1;
+    }
+
+    var footer = notice;
+    if confirming_quit {
+        footer = "Unsaved note: y save + quit, n discard, Esc keep editing";
+    } else if dirty {
+        footer = "Unsaved changes  |  Ctrl-S save  |  Ctrl-Q quit";
+    }
+    screen_text(1, height - 1, footer, style(tui::Color::Yellow(), false, false, false));
+    tui_ffi::present()!!;
+}
+
+@async fn main() -> nil {
+    const path = storage_path();
+    const initial_value = load_document(path)!!;
+    var area = tui::text_area_from_str(initial_value);
+    var document_bytes = bytes::len(bytes::from_str(initial_value)!!)!!;
+    var dirty = false;
+    var confirming_quit = false;
+    var focus = tui::focus_state_empty();
+    var line_view = tui::list_state_empty();
+    var help_view = tui::list_state_empty();
+    var editor_window = 0;
+    var help_window = 0;
+    var last_width = -1;
+    var last_height = -1;
+    var notice = "Ready";
+
+    tui_ffi::open()!!;
+    defer { tui_ffi::close()!!; }
+    var running = true;
+    while running {
+        const event = poll_event();
+        const width = tui_ffi::width()!!;
+        const height = tui_ffi::height()!!;
+        var page_size = height - 6;
+        if page_size < 1 { page_size = 1; }
+        if width != last_width || height != last_height {
+            destroy_panels(editor_window, help_window);
+            editor_window = 0;
+            help_window = 0;
+            if width >= MIN_WIDTH && height >= MIN_HEIGHT {
+                const panels = create_panels(width, height);
+                editor_window = panels[0]!!;
+                help_window = panels[1]!!;
+            }
+            last_width = width;
+            last_height = height;
+        }
+
+        when event is tui::Event::Key(key) {
+            if confirming_quit {
+                when key is tui::Key::Escape { confirming_quit = false; }
+                when key is tui::Key::Character(codepoint) {
+                    if codepoint == 121 || codepoint == 89 {
+                        await save_document(path, tui::text_area_value(area))!!;
+                        dirty = false;
+                        running = false;
+                    }
+                    if codepoint == 110 || codepoint == 78 { running = false; }
+                }
+            } else {
+                when key is tui::Key::Tab {
+                    focus = tui::focus_state_next(focus, 2);
+                }
+                when key is tui::Key::BackTab {
+                    focus = tui::focus_state_previous(focus, 2);
+                }
+                when key is tui::Key::Escape {
+                    if focus.focused == FOCUS_HELP {
+                        focus = tui::focus_state_select(focus, FOCUS_EDITOR, 2);
+                    } else {
+                        if dirty { confirming_quit = true; }
+                        else { running = false; }
+                    }
+                }
+                when key is tui::Key::Character(codepoint) {
+                    if codepoint == 19 {
+                        await save_document(path, tui::text_area_value(area))!!;
+                        dirty = false;
+                        notice = "Saved atomically";
+                    } else if codepoint == 17 {
+                        if dirty { confirming_quit = true; }
+                        else { running = false; }
+                    } else if focus.focused == FOCUS_HELP {
+                        if codepoint == 106 { help_view = tui::list_state_move(help_view, 1, 11, page_size); }
+                        if codepoint == 107 { help_view = tui::list_state_move(help_view, -1, 11, page_size); }
+                    } else if codepoint >= 32 && codepoint != 127 {
+                        const current_line = tui::text_area_line(area, tui::text_area_cursor_line(area));
+                        const encoded = tui::codepoint_text(codepoint)!!;
+                        const added_bytes = bytes::len(bytes::from_str(encoded)!!)!!;
+                        if line_characters(current_line) < MAX_LINE_CHARACTERS &&
+                            document_bytes + added_bytes <= MAX_DOCUMENT_BYTES {
+                            area = tui::text_area_insert(area, encoded);
+                            document_bytes += added_bytes;
+                            dirty = true;
+                            notice = "Editing";
+                        } else {
+                            notice = "Document limit reached";
+                        }
+                    }
+                }
+                when key is tui::Key::Up {
+                    if focus.focused == FOCUS_EDITOR { area = tui::text_area_up(area); }
+                    else { help_view = tui::list_state_move(help_view, -1, 11, page_size); }
+                }
+                when key is tui::Key::Down {
+                    if focus.focused == FOCUS_EDITOR { area = tui::text_area_down(area); }
+                    else { help_view = tui::list_state_move(help_view, 1, 11, page_size); }
+                }
+                when key is tui::Key::Left {
+                    if focus.focused == FOCUS_EDITOR { area = tui::text_area_left(area); }
+                }
+                when key is tui::Key::Right {
+                    if focus.focused == FOCUS_EDITOR { area = tui::text_area_right(area); }
+                }
+                when key is tui::Key::Home {
+                    if focus.focused == FOCUS_EDITOR { area = tui::text_area_home(area); }
+                    else { help_view = tui::list_state_select(help_view, 0, 11, page_size); }
+                }
+                when key is tui::Key::End {
+                    if focus.focused == FOCUS_EDITOR { area = tui::text_area_end(area); }
+                    else { help_view = tui::list_state_select(help_view, 10, 11, page_size); }
+                }
+                when key is tui::Key::PageUp {
+                    if focus.focused == FOCUS_EDITOR { area = tui::text_area_page_up(area, page_size); }
+                    else { help_view = tui::list_state_move(help_view, -page_size, 11, page_size); }
+                }
+                when key is tui::Key::PageDown {
+                    if focus.focused == FOCUS_EDITOR { area = tui::text_area_page_down(area, page_size); }
+                    else { help_view = tui::list_state_move(help_view, page_size, 11, page_size); }
+                }
+                when key is tui::Key::Enter {
+                    if focus.focused == FOCUS_EDITOR &&
+                        tui::text_area_line_count(area) < MAX_DOCUMENT_LINES &&
+                        document_bytes < MAX_DOCUMENT_BYTES {
+                        area = tui::text_area_newline(area);
+                        document_bytes += 1;
+                        dirty = true;
+                    }
+                }
+                when key is tui::Key::Backspace {
+                    if focus.focused == FOCUS_EDITOR {
+                        if area.cursor > 0 {
+                            const removed = area.characters[area.cursor - 1]!!;
+                            document_bytes -= bytes::len(bytes::from_str(removed)!!)!!;
+                            area = tui::text_area_backspace(area);
+                            dirty = true;
+                        }
+                    }
+                }
+                when key is tui::Key::Delete {
+                    if focus.focused == FOCUS_EDITOR {
+                        if area.cursor < area.characters.len() {
+                            const removed = area.characters[area.cursor]!!;
+                            document_bytes -= bytes::len(bytes::from_str(removed)!!)!!;
+                            area = tui::text_area_delete(area);
+                            dirty = true;
+                        }
+                    }
+                }
+            }
+        }
+        when event is tui::Event::Mouse(x, y, button, shift, control, alt) {
+            var choose = false;
+            when button is tui::MouseButton::LeftPress { choose = true; }
+            when button is tui::MouseButton::LeftClick { choose = true; }
+            if choose && width >= MIN_WIDTH && height >= MIN_HEIGHT {
+                const cells = tui::grid_layout(
+                    tui::Rect(x: 0, y: 1, width: width, height: height - 2),
+                    2,
+                    1,
+                    1,
+                    0,
+                );
+                if tui::contains(cells[0]!!, x, y) {
+                    focus = tui::focus_state_select(focus, FOCUS_EDITOR, 2);
+                    const editor_rect = cells[0]!!;
+                    const clicked_line = y - editor_rect.y - 3 + line_view.scroll;
+                    if clicked_line >= 0 && clicked_line < tui::text_area_line_count(area) {
+                        area = tui::text_area_set_cursor(area, clicked_line, 0);
+                    }
+                }
+                if tui::contains(cells[1]!!, x, y) {
+                    focus = tui::focus_state_select(focus, FOCUS_HELP, 2);
+                    const help_rect = cells[1]!!;
+                    const clicked_help = y - help_rect.y - 2 + help_view.scroll;
+                    if clicked_help >= 0 && clicked_help < 11 {
+                        help_view = tui::list_state_select(help_view, clicked_help, 11, page_size);
+                    }
+                }
+            }
+            if shift || control || alt { notice = "Mouse modifier pressed"; }
+        }
+
+        line_view = tui::list_state_select(
+            line_view,
+            tui::text_area_cursor_line(area),
+            tui::text_area_line_count(area),
+            page_size,
+        );
+        help_view = tui::list_state_select(help_view, help_view.selected, 11, page_size);
+        draw_note(
+            width,
+            height,
+            editor_window,
+            help_window,
+            area,
+            line_view,
+            help_view,
+            focus,
+            dirty,
+            confirming_quit,
+            notice,
+        );
+        if running { time::sleep(0.03)!!; }
+    }
+}

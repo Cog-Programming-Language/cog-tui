@@ -1,0 +1,137 @@
+package "cog-tui" version="0.1.0" kind="library" {
+    asset "LICENSE"
+    asset "THIRD_PARTY_NOTICES.md"
+    asset "third_party/ncurses/COPYING"
+    plugin version=1 {
+        library target="x86_64-unknown-linux-gnu" path="build/libcog_tui.so"
+
+        function "tui_ffi::open" result="nil" {
+            effect "input"
+            effect "output"
+        }
+        function "tui_ffi::close" result="nil" {
+            effect "output"
+        }
+        function "tui_ffi::width" result="int" {
+            effect "input"
+        }
+        function "tui_ffi::height" result="int" {
+            effect "input"
+        }
+        function "tui_ffi::clear" result="nil" {
+            effect "output"
+        }
+        function "tui_ffi::text" result="nil" {
+            param "int"
+            param "int"
+            param "str"
+            param "int"
+            effect "output"
+        }
+        function "tui_ffi::styled_text" result="nil" {
+            param "int"
+            param "int"
+            param "str"
+            param "int"
+            param "int"
+            param "int"
+            effect "output"
+        }
+        function "tui_ffi::border" result="nil" {
+            param "int"
+            param "int"
+            param "int"
+            param "int"
+            param "int"
+            effect "output"
+        }
+        function "tui_ffi::styled_border" result="nil" {
+            param "int"
+            param "int"
+            param "int"
+            param "int"
+            param "int"
+            param "int"
+            param "int"
+            effect "output"
+        }
+        function "tui_ffi::window_create" result="int" {
+            param "int"
+            param "int"
+            param "int"
+            param "int"
+            effect "input"
+            effect "output"
+        }
+        function "tui_ffi::window_destroy" result="nil" {
+            param "int"
+            effect "output"
+        }
+        function "tui_ffi::window_move" result="nil" {
+            param "int"
+            param "int"
+            param "int"
+            effect "input"
+            effect "output"
+        }
+        function "tui_ffi::window_resize" result="nil" {
+            param "int"
+            param "int"
+            param "int"
+            effect "input"
+            effect "output"
+        }
+        function "tui_ffi::window_clear" result="nil" {
+            param "int"
+            effect "output"
+        }
+        function "tui_ffi::window_raise" result="nil" {
+            param "int"
+            effect "output"
+        }
+        function "tui_ffi::window_text" result="nil" {
+            param "int"
+            param "int"
+            param "int"
+            param "str"
+            param "int"
+            param "int"
+            param "int"
+            effect "output"
+        }
+        function "tui_ffi::window_border" result="nil" {
+            param "int"
+            param "int"
+            param "int"
+            param "int"
+            effect "output"
+        }
+        function "tui_ffi::present" result="nil" {
+            effect "output"
+        }
+        function "tui_ffi::poll_key" result="int" {
+            effect "input"
+        }
+        function "tui_ffi::poll_event" result="int" {
+            effect "input"
+        }
+        function "tui_ffi::event_code" result="int" {
+            effect "input"
+        }
+        function "tui_ffi::event_x" result="int" {
+            effect "input"
+        }
+        function "tui_ffi::event_y" result="int" {
+            effect "input"
+        }
+        function "tui_ffi::event_button" result="int" {
+            effect "input"
+        }
+        function "tui_ffi::event_modifiers" result="int" {
+            effect "input"
+        }
+        function "tui_ffi::mouse_available" result="int" {
+            effect "input"
+        }
+    }
+}
